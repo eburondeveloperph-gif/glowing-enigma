@@ -1,66 +1,45 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
-*/
-import { useEffect, useRef } from 'react';
-import WelcomeScreen from '../welcome-screen/WelcomeScreen';
-// FIX: Import LiveServerContent to correctly type the content handler.
-import { Modality, LiveServerContent } from '@google/genai';
+ */
 
+import { useEffect, useCallback } from 'react';
+import { LiveServerContent, Modality } from '@google/genai';
+import WelcomeScreen from '../welcome-screen/WelcomeScreen';
 import { useLiveAPIContext } from '../../../contexts/LiveAPIContext';
-import {
-  useSettings,
-  useLogStore,
-  ConversationTurn,
-} from '../../../lib/state';
+import { useSettings, useLogStore } from '../../../lib/state';
 import { useHistoryStore } from '../../../lib/history';
 import { useAuth, updateUserConversations } from '../../../lib/auth';
-import { GENIUS_MODE_PROMPT, PURE_TRANSLATION_PROMPT, NATURAL_EXPRESSION_PROMPT } from '../../../lib/prompts';
+import { PURE_TRANSLATION_PROMPT } from '../../../lib/prompts';
 import { getTrainingExamples, TRAINING_DATA } from '../../../lib/training';
 
 export default function StreamingConsole() {
   const { client, setConfig, waitForAudioCompletion, getTTSParameters } = useLiveAPIContext();
-  const { systemPrompt, voice, language1, language2, topic } = useSettings();
+  const { voice, language1, language2, topic } = useSettings();
   const { addHistoryItem } = useHistoryStore();
   const { user } = useAuth();
 
-  const turns = useLogStore(state => state.turns);
-  const scrollRef = useRef<HTMLDivElement>(null);
-
-  // Create dynamic system prompt with language mapping, genius mode, and training examples
-  const createSystemPrompt = () => {
+  const createSystemPrompt = useCallback(() => {
+    const langPair = `## LANGUAGE PAIR\nGuest language: ${language1}. Staff language: ${language2}.\n- Input in ${language1} → output in ${language2}\n- Input in ${language2} → output in ${language1}\n- Input in ANY other language → output in ${language2}\n\n## SPECIFIC LANGUAGE RULES\n- English → Dutch Flemish\n- Dutch Flemish → English\n- Thai → Dutch Flemish\n- Arabic → Dutch Flemish\n- NEVER output in the same language as input\n\n`;
     const topicContext = topic?.trim()
-      ? `The conversation is about: "${topic}". Use this context from the first word—apply appropriate terminology, register, and domain knowledge immediately.`
-      : 'No specific topic provided. Infer domain from context from the first utterance.';
-    const geniusPrompt = GENIUS_MODE_PROMPT.replace('{topic_context}', topicContext);
+      ? `Topic: "${topic}". Use appropriate terminology.\n\n`
+      : '';
     const translationPrompt = PURE_TRANSLATION_PROMPT;
     const trainingExamples = getTrainingExamples(language1, language2, TRAINING_DATA);
 
-    const finalPrompt =
-      geniusPrompt +
-      '\n\n---\n\n' +
-      translationPrompt +
-      '\n\n' +
-      NATURAL_EXPRESSION_PROMPT +
-      trainingExamples;
+    return langPair + translationPrompt + topicContext + trainingExamples;
+  }, [language1, language2, topic]);
 
-    return finalPrompt;
-  };
-
-  // Set the configuration for the Live API
   useEffect(() => {
-    const config: any = {
-      responseModalities: 'AUDIO',
-      // Enable transcription so we receive inputTranscription (user speech) and outputTranscription (model translation)
+    const config = {
+      responseModalities: [Modality.AUDIO],
       inputAudioTranscription: {},
       outputAudioTranscription: {},
-      // Genius mode: focused, high-intelligence generation
       generationConfig: {
         temperature: 0.35,
         topP: 0.95,
         topK: 40,
       },
-      // Disable thinking output - only show final translation
       thinkingConfig: { includeThoughts: false },
       speechConfig: {
         voiceConfig: {
@@ -77,7 +56,7 @@ export default function StreamingConsole() {
     // Add TTS parameters for nuance mimicry
     const ttsParams = getTTSParameters();
     if (ttsParams) {
-      config.speechConfig.nuanceParams = {
+      (config.speechConfig as Record<string, unknown>).nuanceParams = {
         pitch: ttsParams.pitch,
         rate: ttsParams.rate,
         volume: ttsParams.volume,
@@ -87,30 +66,18 @@ export default function StreamingConsole() {
       };
     }
 
-    setConfig(config);
-  }, [setConfig, systemPrompt, voice, getTTSParameters, language1, language2, topic]);
+    setConfig(config as unknown as Parameters<typeof setConfig>[0]);
+  }, [setConfig, createSystemPrompt, voice, getTTSParameters, language1, language2, topic]);
 
   useEffect(() => {
     const { addTurn, updateLastTurn } = useLogStore.getState();
 
     const handleInputTranscription = (text: string, isFinal: boolean) => {
-      console.log('🎤 Input transcription received:', { text, isFinal, length: text.length });
-      
       const turns = useLogStore.getState().turns;
       const last = turns[turns.length - 1];
-      
-      console.log('📝 Current turns:', turns.length);
-      console.log('👤 Last turn:', last ? { role: last.role, text: last.text, isFinal: last.isFinal } : 'none');
-      
       if (last && last.role === 'user' && !last.isFinal) {
-        const newText = last.text + text;
-        console.log('➕ Accumulating text:', { oldText: last.text, addText: text, newText });
-        updateLastTurn({
-          text: newText,
-          isFinal,
-        });
+        updateLastTurn({ text: last.text + text, isFinal });
       } else {
-        console.log('🆕 Creating new user turn:', { text, isFinal });
         addTurn({ role: 'user', text, isFinal });
       }
     };
@@ -118,8 +85,10 @@ export default function StreamingConsole() {
     const cleanDisplayText = (raw: string): string => {
       if (!raw?.trim()) return '';
       let s = raw;
+      // Strip thinking/reasoning
       s = s.replace(/^(?:Thought|Thinking|Let me think|Hmm,?|First I need to|I need to)[^.]*\.?\s*/gim, '');
       s = s.replace(/^\[?(?:thought|reasoning|internal)[\s\S]*?\]\s*/gim, '');
+      // Strip SSML tags
       s = s.replace(/<speak[^>]*>|<\/speak>/gi, '');
       s = s.replace(/<prosody[^>]*>|<\/prosody>/gi, '');
       s = s.replace(/<break[^>]*\/?>/gi, ' ');
@@ -131,33 +100,25 @@ export default function StreamingConsole() {
       s = s.replace(/<audio[^>]*>|<\/audio>/gi, '');
       s = s.replace(/<[^>]+>/g, '');
       s = s.replace(/\*\*[^*]+\*\*/g, '');
+      // Strip metadata (never spoken or displayed)
       s = s.replace(/^Translating[^:]*:\s*/gi, '');
+      s = s.replace(/^Translation in [^:]+:\s*/gi, '');
+      s = s.replace(/\s*\(TTS audio\)\s*$/gi, '');
       s = s.replace(/^\[.*?\]\s*/g, '');
+      s = s.replace(/\s+debug\s*$/gi, '');
+      // Fix missing space after sentence punctuation
+      s = s.replace(/([.!?,])([A-Za-zÀ-ÿ])/g, '$1 $2');
       return s.trim();
     };
 
     const handleOutputTranscription = (text: string, isFinal: boolean) => {
-      console.log('🤖 Output transcription received:', { text, isFinal, length: text.length });
-      
       const cleaned = cleanDisplayText(text);
-      console.log('🧹 Cleaned text:', cleaned);
       if (!cleaned) return;
-      
       const turns = useLogStore.getState().turns;
       const last = turns[turns.length - 1];
-      
-      console.log('📝 Agent turns:', turns.length);
-      console.log('🤖 Last agent turn:', last ? { role: last.role, text: last.text, isFinal: last.isFinal } : 'none');
-      
       if (last && last.role === 'agent' && !last.isFinal) {
-        const newText = last.text + cleaned;
-        console.log('➕ Accumulating agent text:', { oldText: last.text, addText: cleaned, newText });
-        updateLastTurn({
-          text: newText,
-          isFinal,
-        });
+        updateLastTurn({ text: last.text + cleaned, isFinal });
       } else {
-        console.log('🆕 Creating new agent turn:', { text: cleaned, isFinal });
         addTurn({ role: 'agent', text: cleaned, isFinal });
       }
     };
